@@ -41,7 +41,7 @@ our $VERSION = '0.1.0';
 =head1 SYNOPSIS
 
 generic_entity B<-u> [B<-d> <cache dir>] [B<--dmi>] [B<--smart>] [B<--smart-cache> <cache>]
-[B<--smart-mode> <mode>] [B<--ipmi>][B<--state>] [B<--thresholds>]
+[B<--smart-mode> <mode>] [B<--ipmi>] [B<--state>] [B<--thresholds>] [B<--gpu>] [B<--gpu-clock>]
 
 generic_entity B<-p> <base OID> [B<-d> <cache dir>]
 
@@ -50,8 +50,8 @@ generic_entity B<-w> [B<-d> <cache dir>]
 =head1 DESCRIPTION
 
 Reports hardware inventory from the SMBIOS tables via dmidecode, disks
-and their temperatures from the smart-v1 extend's cache or smartctl, and BMC sensors
-via freeipmi, as ENTITY-MIB inventory, ENTITY-SENSOR-MIB sensors, and
+and their temperatures from the smart-v1 extend's cache or smartctl, NVIDIA GPUs
+via nvidia-smi, and BMC sensors via freeipmi, as ENTITY-MIB inventory, ENTITY-SENSOR-MIB sensors, and
 ENTITY-STATE-MIB state.
 
 Nothing in it is specific to a OS, so it is for the unix systems that
@@ -93,6 +93,8 @@ current, with useSN set to 0 in its config, see B<--smart-mode>, or
 smartmontools 7.0 or newer.
 
 freeipmi for B<--ipmi>, plus a BMC the kernel can reach.
+
+nvidia-smi from the NVIDIA driver plus XML::LibXML for B<--gpu>.
 
 The tools are looked for in the path, then in /usr/local, /usr/pkg, and
 /opt/local, as cron often has a minimal path.
@@ -156,16 +158,30 @@ C<bmc-info>, and its sensors via C<ipmi-sensors>. Temperature, voltage,
 current, power, and fan readings are reported. Discrete sensors and those
 in other units, such as percent, are skipped.
 
+=head2 --gpu
+
+Add the NVIDIA GPUs via C<nvidia-smi>, with their VBIOS version and
+serial, plus their temperature, memory temperature, and power when it
+has them. Fan speed and utilization are skipped, as ENTITY-SENSOR-MIB
+lacks a percent type. Other GPUs are not reported, as there is no OS
+independent way to find them.
+
+nvidia-smi can take a second or more per run without persistence mode on.
+
+=head2 --gpu-clock
+
+Add the GPU graphics and memory clocks, in MHz. Implies B<--gpu>.
+
 =head2 --state
 
-Add ENTITY-STATE-MIB state for the BMC with B<--ipmi> and the disks with
-B<--smart>.
+Add ENTITY-STATE-MIB state for the BMC with B<--ipmi>, the disks with
+B<--smart>, and the GPUs with B<--gpu>.
 
 =head2 --thresholds
 
 Add the CISCO-ENTITY-SENSOR-MIB entSensorThresholdTable, under
 .1.3.6.1.4.1.9.9.91, for sensors that have thresholds, which are the
-B<--ipmi> and B<--smart> ones. See L</THRESHOLDS>.
+B<--ipmi>, B<--smart>, and B<--gpu> ones. See L</THRESHOLDS>.
 
 =head2 -p <base OID>
 
@@ -186,7 +202,7 @@ entity.json in it, with state.json holding what is needed between runs.
 
 - 1000000000 and up :: Everything else. Each is given the next free index
   the first time it is seen, keyed by something stable such as the DIMM
-  locator or the disk name. That is saved in state.json.
+  locator, the disk name, or the GPU's PCI address. That is saved in state.json.
   Removing it renumbers everything.
 
 =head1 THRESHOLDS
@@ -208,7 +224,9 @@ indexed by the entPhysicalIndex of the sensor, then the threshold.
 - 6 :: Upper non-recoverable, critical, greater or equal.
 
 Only the ones the BMC has are present. Disk temperatures only have 5, the
-drive's temperature limit. The value uses the same scale and precision as
+drive's temperature limit. GPU temperatures have the max operating
+temperature as 4, the slowdown one as 5, and the shutdown one as 6, with
+memory temperatures having their max as 5. The value uses the same scale and precision as
 the sensor's entPhySensorValue. entSensorThresholdEvaluation is true if
 the reading is past it. entSensorThresholdNotificationEnable is always
 false, as no traps are sent.
@@ -219,8 +237,8 @@ It needs its own pass_persist line...
 
 =head1 STATE
 
-With B<--state>, the entStateTable has a row for the BMC with B<--ipmi>
-and each disk with B<--smart>.
+With B<--state>, the entStateTable has a row for the BMC with B<--ipmi>,
+each disk with B<--smart>, and each GPU with B<--gpu>.
 
 - BMC :: entStateOper is enabled. entStateAlarm has critical set if any
   sensor is at or past a non-recoverable threshold, major for a critical
@@ -232,6 +250,11 @@ and each disk with B<--smart>.
   read it, and major if it is over its temperature limit. A disk with no
   SMART health status, such as some virtual disks, never has critical set.
 
+- GPUs :: entStateOper is enabled. entStateAlarm has critical set for
+  uncorrected ECC errors since boot, retired or remapped memory pending a
+  reset, or a failed remap, major for a hardware thermal slowdown, and
+  warning for a software thermal or power brake slowdown.
+
 The rest of the columns are unknown.
 
 =head1 INSTALL
@@ -240,13 +263,22 @@ Debian...
 
     apt-get install libjson-perl libfile-slurp-perl dmidecode freeipmi-tools smartmontools
 
+    # for --gpu, plus the NVIDIA driver
+    apt-get install libxml-libxml-perl
+
 FreeBSD...
 
     pkg install p5-JSON p5-File-Slurp dmidecode freeipmi smartmontools
 
+    # for --gpu, plus the nvidia-driver package
+    pkg install p5-XML-LibXML
+
 Generic...
 
     cpanm JSON File::Slurp
+
+    # for --gpu
+    cpanm XML::LibXML
 
 =cut
 
@@ -618,6 +650,243 @@ sub parse_smartctl {
 	return \%smart_disk;
 } ## end sub parse_smartctl
 
+# Parses the XML from 'nvidia-smi -q -x' into the GPUs it lists, with their readings
+# already mapped to ENTITY-SENSOR-MIB sensors and their health to entStateAlarm. Field
+# names have changed between driver versions, so both the old and new ones are checked
+# where they differ. XML::LibXML is only loaded here, so it is only needed for NVIDIA.
+#
+# Args:
+# - $nvidia_smi_xml :: The full output as a string. Trimmed down, it looks like...
+#
+#       <nvidia_smi_log>
+#           <gpu id="00000000:01:00.0">
+#               <product_name>NVIDIA GeForce RTX 3060</product_name>
+#               <temperature>
+#                   <gpu_temp>45 C</gpu_temp>
+#                   <gpu_temp_slow_threshold>95 C</gpu_temp_slow_threshold>
+#               </temperature>
+#           </gpu>
+#       </nvidia_smi_log>
+#
+# Returns undef if XML::LibXML is missing or the XML can not be parsed, else a array
+# ref with a hash ref per GPU. pci_address is the bus ID in the form sysfs uses,
+# 0000:01:00.0. name, serial, uuid, and vbios_version are '' if nvidia-smi shows N/A.
+#
+# sensors has a hash ref per reading present, each with key, a stable name for the
+# index, label, for the sensor name, the type, scale, precision, value, units, and
+# thresholds as $add_sensor takes them, and clock, true for the clock sensors. The
+# temperature limits are max operating as 4, slowdown as 5, and shutdown as 6, with
+# the memory one as 5.
+#
+# alarms is the entStateAlarm bits. critical is set for uncorrected ECC errors since
+# boot or retired or remapped memory pending a reset, or a failed remap. major is set
+# for a hardware thermal slowdown, and warning for a software thermal or power brake one.
+#
+#     [
+#         {
+#             pci_address   => '0000:01:00.0',
+#             name          => 'NVIDIA GeForce RTX 3060',
+#             serial        => '',
+#             uuid          => 'GPU-5d9c4a3e-0b6a-7c1d-2f8e-9a0b1c2d3e4f',
+#             vbios_version => '94.06.2F.00.9A',
+#             sensors       => [
+#                 {
+#                     key        => 'temperature',
+#                     label      => 'Temperature',
+#                     type       => 8,
+#                     scale      => 9,
+#                     precision  => 0,
+#                     value      => 45,
+#                     units      => 'C',
+#                     clock      => 0,
+#                     thresholds => [ { index => 5, severity => 20, relation => 4, value => 95, crossed => 0 } ],
+#                 },
+#             ],
+#             alarms => { critical => 0, major => 0, warning => 0 },
+#         },
+#     ]
+#
+# Example:
+#
+#     my $nvidia_gpus = parse_nvidia_smi($nvidia_smi_xml) // [];
+sub parse_nvidia_smi {
+	my ($nvidia_smi_xml) = @_;
+
+	return undef if !eval { require XML::LibXML; 1 };
+	# the DOCTYPE names a DTD file that is not installed, so it is not loaded
+	my $document = eval { XML::LibXML->load_xml( string => $nvidia_smi_xml, load_ext_dtd => 0, no_network => 1 ); };
+	return undef if !defined($document);
+
+	# Returns the first number found at any of the XPaths, in order, or undef. nvidia-smi
+	# prints numbers with their units, such as '45 C' or '21.30 W', and N/A when it has none.
+	my $first_number = sub {
+		my ( $gpu_node, @xpaths ) = @_;
+		foreach my $xpath (@xpaths) {
+			foreach my $node ( $gpu_node->findnodes($xpath) ) {
+				return $1 if $node->textContent =~ /^\s*(-?\d+(?:\.\d+)?)/;
+			}
+		}
+		return undef;
+	};
+	my $text_at = sub {
+		my ( $gpu_node, $xpath ) = @_;
+		my $text = $gpu_node->findvalue($xpath) =~ s/^\s+|\s+$//gr;
+		return $text =~ m{^\[?N/A\]?$} ? '' : $text;
+	};
+
+	# Each reading's XPaths, tried in order, and how it is sent. limits are the XPath of
+	# each temperature limit with its entSensorThresholdIndex and CatalystSeverity. The power
+	# readings moved to gpu_power_readings in 535, with power_draw split into average and instant.
+	my $power_readings = '*[self::power_readings or self::gpu_power_readings]';
+	my @sensor_kinds   = (
+		{
+			key       => 'temperature',
+			label     => 'Temperature',
+			xpaths    => ['temperature/gpu_temp'],
+			type      => 8,
+			scale     => 9,
+			precision => 0,
+			units     => 'C',
+			limits    => [
+				[ 'temperature/gpu_temp_max_gpu_threshold', 4, 10 ],
+				[ 'temperature/gpu_temp_slow_threshold',    5, 20 ],
+				[ 'temperature/gpu_temp_max_threshold',     6, 30 ],
+			],
+		},
+		{
+			key       => 'memory_temperature',
+			label     => 'Memory Temperature',
+			xpaths    => ['temperature/memory_temp'],
+			type      => 8,
+			scale     => 9,
+			precision => 0,
+			units     => 'C',
+			limits    => [ [ 'temperature/gpu_temp_max_mem_threshold', 5, 20 ] ],
+		},
+		{
+			key    => 'power',
+			label  => 'Power',
+			xpaths => [
+				$power_readings . '/power_draw',
+				$power_readings . '/average_power_draw',
+				$power_readings . '/instant_power_draw'
+			],
+			type      => 6,
+			scale     => 9,
+			precision => 2,
+			units     => 'W',
+		},
+		{
+			key       => 'graphics_clock',
+			label     => 'Graphics Clock',
+			xpaths    => ['clocks/graphics_clock'],
+			type      => 7,
+			scale     => 10,
+			precision => 0,
+			units     => 'MHz',
+			clock     => 1,
+		},
+		{
+			key       => 'memory_clock',
+			label     => 'Memory Clock',
+			xpaths    => ['clocks/mem_clock'],
+			type      => 7,
+			scale     => 10,
+			precision => 0,
+			units     => 'MHz',
+			clock     => 1,
+		},
+	);
+
+	my @gpus;
+	foreach my $gpu_node ( $document->findnodes('/nvidia_smi_log/gpu') ) {
+		# nvidia-smi uses a 8 digit domain, sysfs a 4 digit one
+		my @address_parts
+			= ( $gpu_node->getAttribute('id') // '' )
+			=~ /^([[:xdigit:]]+):([[:xdigit:]]+):([[:xdigit:]]+)\.([[:xdigit:]]+)$/
+			or next;
+		my %gpu = (
+			pci_address   => sprintf( '%04x:%02x:%02x.%x', map { hex($_) } @address_parts ),
+			name          => $text_at->( $gpu_node, 'product_name' ),
+			serial        => $text_at->( $gpu_node, 'serial' ),
+			uuid          => $text_at->( $gpu_node, 'uuid' ),
+			vbios_version => $text_at->( $gpu_node, 'vbios_version' ),
+			sensors       => [],
+		);
+
+		foreach my $sensor_kind (@sensor_kinds) {
+			my $reading    = $first_number->( $gpu_node, @{ $sensor_kind->{xpaths} } ) // next;
+			my $multiplier = 10**$sensor_kind->{precision};
+
+			my @thresholds;
+			foreach my $limit ( @{ $sensor_kind->{limits} || [] } ) {
+				my ( $limit_xpath, $threshold_index, $severity ) = @{$limit};
+				my $limit_value = $first_number->( $gpu_node, $limit_xpath ) // next;
+				push(
+					@thresholds,
+					{
+						index    => $threshold_index,
+						severity => $severity,
+						relation => 4,
+						value    => sprintf( '%.0f', $limit_value * $multiplier ),
+						crossed  => $reading >= $limit_value ? 1 : 0,
+					}
+				);
+			} ## end foreach my $limit ( @{ $sensor_kind->{limits} ||...})
+
+			push(
+				@{ $gpu{sensors} },
+				{
+					key        => $sensor_kind->{key},
+					label      => $sensor_kind->{label},
+					type       => $sensor_kind->{type},
+					scale      => $sensor_kind->{scale},
+					precision  => $sensor_kind->{precision},
+					value      => sprintf( '%.0f', $reading * $multiplier ),
+					units      => $sensor_kind->{units},
+					clock      => $sensor_kind->{clock} ? 1 : 0,
+					thresholds => \@thresholds,
+				}
+			);
+		} ## end foreach my $sensor_kind (@sensor_kinds)
+
+		# clocks_throttle_reasons was renamed clocks_event_reasons in 535, with the
+		# prefix of each reason renamed to match. Each is Active or Not Active.
+		my %slowdowns;
+		foreach my $reason_node ( $gpu_node->findnodes('clocks_throttle_reasons/* | clocks_event_reasons/*') ) {
+			my $reason = $reason_node->nodeName =~ s/^clocks_(?:throttle|event)_reason_//r;
+			$slowdowns{$reason} = $reason_node->textContent =~ /^\s*Active/ ? 1 : 0;
+		}
+
+		# Older drivers count uncorrected errors as double_bit, newer ones split them into
+		# sram and dram. Consumer cards lack ECC and show N/A, which is skipped.
+		my $uncorrected_ecc = 0;
+		my $ecc_xpaths
+			= 'ecc_errors/volatile/double_bit/total | ecc_errors/volatile/sram_uncorrectable | ecc_errors/volatile/dram_uncorrectable';
+		foreach my $ecc_node ( $gpu_node->findnodes($ecc_xpaths) ) {
+			$uncorrected_ecc += $1 if $ecc_node->textContent =~ /^\s*(\d+)/;
+		}
+
+		# pending_retirement was renamed pending_blacklist. Remapped rows replaced page
+		# retirement on Ampere and later. Both are Yes or No, or N/A if not supported.
+		my $memory_pending
+			= $gpu_node->findvalue(
+			'retired_pages/pending_retirement | retired_pages/pending_blacklist | remapped_rows/remapped_row_pending')
+			=~ /Yes/;
+		my $remap_failed = $gpu_node->findvalue('remapped_rows/remapped_row_failure') =~ /Yes/;
+
+		$gpu{alarms} = {
+			critical => ( $uncorrected_ecc > 0 || $memory_pending || $remap_failed )               ? 1 : 0,
+			major    => $slowdowns{hw_thermal_slowdown}                                            ? 1 : 0,
+			warning  => ( $slowdowns{sw_thermal_slowdown} || $slowdowns{hw_power_brake_slowdown} ) ? 1 : 0,
+		};
+
+		push( @gpus, \%gpu );
+	} ## end foreach my $gpu_node ( $document->findnodes('/nvidia_smi_log/gpu'...))
+
+	return \@gpus;
+} ## end sub parse_nvidia_smi
+
 # Reads the cache and returns the OIDs in it that are under the base OID, in order.
 #
 # Args:
@@ -672,7 +941,7 @@ sub load_cache {
 my %opts;
 Getopt::Long::Configure( 'bundling', 'no_ignore_case' );
 GetOptions( \%opts, 'u', 'p=s', 'w', 'd=s', 'dmi', 'smart', 'smart-cache=s', 'smart-mode=s', 'ipmi', 'state',
-	'thresholds', 'help', 'version' )
+	'thresholds', 'help', 'version', 'gpu', 'gpu-clock' )
 	or exit 255;
 
 if ( $opts{version} ) {
@@ -689,6 +958,10 @@ if ( $opts{help} ) {
 if ( defined( $opts{'smart-cache'} ) || defined( $opts{'smart-mode'} ) ) {
 	$opts{smart} = 1;
 }
+if ( $opts{'gpu-clock'} ) {
+	$opts{gpu} = 1;
+}
+
 $opts{'smart-mode'} //= 'auto';
 if ( $opts{'smart-mode'} !~ /^(?:auto|extend|smartctl)$/ ) {
 	die('--smart-mode must be auto, extend, or smartctl');
@@ -699,8 +972,8 @@ if ( $modes_given != 1 ) {
 	die('One of -u, -p, or -w is required');
 }
 
-if ( !$opts{u} && grep { defined( $opts{$_} ) } ( 'dmi', 'smart', 'ipmi', 'state', 'thresholds' ) ) {
-	die('--dmi, --smart, --ipmi, --state, and --thresholds need -u');
+if ( !$opts{u} && grep { defined( $opts{$_} ) } ( 'dmi', 'smart', 'ipmi', 'state', 'thresholds', 'gpu' ) ) {
+	die('--dmi, --smart, --ipmi, --state, --thresholds, and --gpu need -u');
 }
 
 my $cache_dir  = defined( $opts{d} ) ? $opts{d} : '/var/cache/generic_entity';
@@ -717,6 +990,10 @@ if ( $opts{u} ) {
 		$commands{ipmi_sensors} = find_command('ipmi-sensors') // die('ipmi-sensors not found, it is in freeipmi');
 		# only used for the BMC details, so it is fine if missing
 		$commands{bmc_info} = find_command('bmc-info');
+	}
+	if ( $opts{gpu} ) {
+		$commands{nvidia_smi} = find_command('nvidia-smi')
+			// die('nvidia-smi not found, it comes with the NVIDIA driver');
 	}
 
 	# auto uses the smart-v1 cache if there is one, otherwise smartctl
@@ -807,8 +1084,8 @@ if ( $opts{u} ) {
 	# Adds a sensor entity and its entPhySensorTable row. Takes index, name,
 	# contained_in, parent_rel_pos, type, scale, precision, value, units, and thresholds.
 	#
-	# type is the entPhySensorType, 1 other, 4 voltsDC, 5 amperes, 6 watts, 8 celsius, or
-	# 10 rpm. scale is the entPhySensorScale, 8 milli or 9 units. value is the integer to
+	# type is the entPhySensorType, 1 other, 4 voltsDC, 5 amperes, 6 watts, 7 hertz, 8 celsius,
+	# or 10 rpm. scale is the entPhySensorScale, 8 milli, 9 units, or 10 mega. value is the integer to
 	# send, the reading being value / 10 ** precision at that scale.
 	#
 	# thresholds is optional and only sent with --thresholds. It is a array ref of hash refs
@@ -1200,6 +1477,59 @@ if ( $opts{u} ) {
 			);
 		} ## end foreach my $smart_key ( sort( keys( %{$smart_disks...})))
 	} ## end if ( $opts{smart} )
+
+	#
+	# GPUs
+	#
+
+	if ( $opts{gpu} ) {
+		my ($nvidia_smi_output) = run_command( $commands{nvidia_smi}, '-q', '-x' );
+		my $nvidia_gpus = parse_nvidia_smi($nvidia_smi_output);
+		if ( !defined($nvidia_gpus) ) {
+			warn('Failed to parse the nvidia-smi output, is XML::LibXML installed?');
+			$nvidia_gpus = [];
+		}
+
+		# identical cards get the PCI address added to tell them apart
+		my %name_counts;
+		$name_counts{ $_->{name} }++ foreach @{$nvidia_gpus};
+
+		my $gpu_position = 1;
+		foreach my $nvidia_gpu ( @{$nvidia_gpus} ) {
+			my $gpu_name = $nvidia_gpu->{name} || 'GPU';
+			if ( $name_counts{ $nvidia_gpu->{name} } > 1 ) {
+				$gpu_name .= ' ' . $nvidia_gpu->{pci_address};
+			}
+
+			my $gpu_key   = 'gpu:' . $nvidia_gpu->{pci_address};
+			my $gpu_index = $index_for->($gpu_key);
+			$add_entity->(
+				index          => $gpu_index,
+				descr          => $gpu_name,
+				name           => $gpu_name,
+				contained_in   => 1,
+				class          => $entity_classes{module},
+				parent_rel_pos => $gpu_position++,
+				firmware_rev   => $nvidia_gpu->{vbios_version},
+				serial         => $nvidia_gpu->{serial},
+				mfg_name       => 'NVIDIA',
+				model_name     => $nvidia_gpu->{name},
+			);
+
+			my $sensor_position = 1;
+			foreach my $gpu_sensor ( @{ $nvidia_gpu->{sensors} } ) {
+				next if $gpu_sensor->{clock} && !$opts{'gpu-clock'};
+				$add_sensor->(
+					index          => $index_for->( $gpu_key . ':' . $gpu_sensor->{key} ),
+					name           => $gpu_name . ' ' . $gpu_sensor->{label},
+					contained_in   => $gpu_index,
+					parent_rel_pos => $sensor_position++,
+					%{$gpu_sensor},
+				);
+			} ## end foreach my $gpu_sensor ( @{ $nvidia_gpu->{sensors...}})
+			$add_state->( index => $gpu_index, admin => 1, oper => 3, alarms => $nvidia_gpu->{alarms} );
+		} ## end foreach my $nvidia_gpu ( @{$nvidia_gpus} )
+	} ## end if ( $opts{gpu} )
 
 	#
 	# IPMI
